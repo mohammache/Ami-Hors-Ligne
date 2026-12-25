@@ -1,0 +1,537 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Write app
+        run: |
+          mkdir -p lib
+          cat > lib/main.dart <<'EOF'
+          import 'dart:convert';
+          import 'dart:io';
+          import 'dart:ui';
+          import 'package:file_picker/file_picker.dart';
+          import 'package:flutter/material.dart';
+          import 'package:flutter_gemma/flutter_gemma.dart';
+          import 'package:flutter_gemma_litertlm/flutter_gemma_litertlm.dart';
+          import 'package:path_provider/path_provider.dart';
+          import 'package:syncfusion_flutter_pdf/pdf.dart';
+          //ENGINE
+          class Store {
+            static Future<File> _file() async => File(
+                '${(await getApplicationDocumentsDirectory()).path}/data.json');
+            static Future<Map<String, dynamic>> load() async {
+              try {
+                return jsonDecode(await (await _file()).readAsString());
+              } catch (_) {
+                return {};
+              }
+            }
+
+            static Future<void> save(Map<String, dynamic> data) async =>
+                (await _file()).writeAsString(jsonEncode(data));
+          }
+
+          class Engine {
+            dynamic _chat;
+            bool get ready => _chat != null;
+
+            Future<void> loadSaved() async {
+              await FlutterGemma.initialize(inferenceEngines: [LiteRtLmEngine()]);
+              await FlutterGemma.installModel(
+                      modelType: ModelType.gemmaIt, fileType: ModelFileType.litertlm)
+                  .fromBundled('model.litertlm')
+                  .install();
+              await _load();
+            }
+
+            Future<List<String>?> readFile() async {
+              final result = await FilePicker.platform.pickFiles(type: FileType.any);
+              final file = result?.files.single;
+              if (file?.path == null) return null;
+              final ext = (file!.extension ?? '').toLowerCase();
+              String text;
+              if (ext == 'pdf') {
+                final doc =
+                    PdfDocument(inputBytes: await File(file.path!).readAsBytes());
+                text = PdfTextExtractor(doc).extractText();
+                doc.dispose();
+              } else if (['txt', 'md', 'csv', 'json', 'dart'].contains(ext)) {
+                text = await File(file.path!).readAsString();
+              } else if (['jpg', 'jpeg', 'png', 'webp'].contains(ext)) {
+                throw 'هاد النموذج ما كيشوفش الصور';
+              } else {
+                throw 'كنقرا غير PDF و txt و md و csv و json و dart';
+              }
+              if (text.trim().isEmpty) throw 'ما لقيتش نص فالملف';
+              if (text.length > 1500) text = text.substring(0, 1500);
+              return [file.name, text];
+            }
+
+            Future<void> _load() async {
+              final model = await FlutterGemma.getActiveModel(maxTokens: 2048);
+              _chat = await model.createChat(
+                  systemInstruction: 'أنت مساعد مفيد. إذا كتب المستخدم بالفرنسية جاوب بالفرنسية، وإلا بالعربية. جاوب باختصار.');
+            }
+
+            Stream<String> ask(List history, String text) async* {
+              await _chat.clearHistory();
+              final recent = history.length > 6 ? history.sublist(history.length - 6) : history;
+              final doc = recent.lastIndexWhere((m) => m.length > 2);
+              for (var i = 0; i < recent.length; i++) {
+                final m = recent[i];
+                await _chat.addQueryChunk(
+                    Message.text(text: i == doc ? m[2] : m[0], isUser: m[1]));
+              }
+              await _chat.addQueryChunk(Message.text(text: text, isUser: true));
+              await for (final r in _chat.generateChatResponseAsync()) {
+                if (r is TextResponse) yield r.token;
+              }
+            }
+          }
+          //END
+          const red = Color(0xFFD32F2F);
+          const blue = Color(0xFF1565C0);
+          final dark = ValueNotifier(true);
+
+          void main() {
+            WidgetsFlutterBinding.ensureInitialized();
+            runApp(ValueListenableBuilder(
+              valueListenable: dark,
+              builder: (_, isDark, __) => MaterialApp(
+                debugShowCheckedModeBanner: false,
+                theme: ThemeData(
+                    colorScheme: ColorScheme.fromSeed(
+                        seedColor: blue,
+                        brightness: isDark ? Brightness.dark : Brightness.light,
+                        surface: isDark ? Colors.black : Colors.white)),
+                builder: (_, child) =>
+                    Directionality(textDirection: TextDirection.rtl, child: child!),
+                home: const Home(),
+              ),
+            ));
+          }
+
+          Widget glass(Widget child) => ClipRRect(
+                borderRadius: BorderRadius.circular(26),
+                child: BackdropFilter(
+                  filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                  child: Material(
+                      color: (dark.value ? Colors.white : Colors.black)
+                          .withValues(alpha: 0.08),
+                      child: child),
+                ),
+              );
+
+          class Glow extends StatefulWidget {
+            const Glow({super.key});
+            @override
+            State<Glow> createState() => _GlowState();
+          }
+
+          class _GlowState extends State<Glow> with SingleTickerProviderStateMixin {
+            late final move =
+                AnimationController(vsync: this, duration: const Duration(seconds: 8))
+                  ..repeat(reverse: true);
+
+            @override
+            void dispose() {
+              move.dispose();
+              super.dispose();
+            }
+
+            Widget blob(Color c, Alignment at) => Align(
+                  alignment: at,
+                  child: Container(
+                    width: 380,
+                    height: 380,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: RadialGradient(
+                          colors: [c.withValues(alpha: 0.55), c.withValues(alpha: 0)]),
+                    ),
+                  ),
+                );
+
+            @override
+            Widget build(BuildContext context) => AnimatedBuilder(
+                  animation: move,
+                  builder: (_, __) {
+                    final t = move.value * 2 - 1;
+                    return Stack(children: [
+                      blob(red, Alignment(t, 1)),
+                      blob(blue, Alignment(-t, 0.3 + t * 0.4)),
+                    ]);
+                  },
+                );
+          }
+
+          class Home extends StatefulWidget {
+            const Home({super.key});
+            @override
+            State<Home> createState() => _HomeState();
+          }
+
+          class _HomeState extends State<Home> {
+            final engine = Engine();
+            final input = TextEditingController();
+            List chats = [];
+            Map? chat;
+            double size = 16;
+            bool busy = true;
+            String error = '';
+            List<String>? file;
+
+            @override
+            void initState() {
+              super.initState();
+              start();
+            }
+
+            Future<void> start() async {
+              final data = await Store.load();
+              setState(() {
+                chats = data['chats'] ?? [];
+                size = (data['size'] ?? 16).toDouble();
+                dark.value = data['dark'] ?? true;
+              });
+              await run(engine.loadSaved);
+            }
+
+            Future<void> run(Future<void> Function() job) async {
+              setState(() {
+                busy = true;
+                error = '';
+              });
+              try {
+                await job();
+              } catch (e) {
+                error = 'وقع مشكل: $e';
+              }
+              setState(() => busy = false);
+            }
+
+            Future<void> save() => Store.save({'chats': chats, 'size': size, 'dark': dark.value});
+
+            Future<void> send(String text) async {
+              text = text.trim();
+              if (file != null && text.isEmpty) text = 'لخص هذا الملف';
+              if (text.isEmpty || busy || !engine.ready) return;
+              final attached = file;
+              final prompt = attached == null
+                  ? text
+                  : 'محتوى الملف:\n${attached[1]}\n\nالسؤال: $text';
+              final shown = attached == null ? text : '📎 ${attached[0]}\n$text';
+              file = null;
+              input.clear();
+              if (chat == null) {
+                chat = {'title': text, 'messages': []};
+                chats.insert(0, chat);
+              }
+              final List messages = chat!['messages'];
+              final history = List.of(messages);
+              final reply = ['', false];
+              messages.addAll([
+                [shown, true, if (attached != null) prompt],
+                reply
+              ]);
+              await run(() async {
+                await for (final token in engine.ask(history, prompt)) {
+                  setState(() => reply[0] = '${reply[0]}$token');
+                }
+              });
+              await save();
+            }
+
+            void openSettings() {
+              showModalBottomSheet(
+                context: context,
+                builder: (sheet) => StatefulBuilder(
+                  builder: (_, refresh) => SafeArea(
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      const ListTile(title: Text('الإعدادات')),
+                      SwitchListTile(
+                        secondary: const Icon(Icons.dark_mode),
+                        title: const Text('وضع الليل'),
+                        value: dark.value,
+                        onChanged: (v) {
+                          dark.value = v;
+                          refresh(() {});
+                          save();
+                        },
+                      ),
+                      ListTile(
+                        leading: const Icon(Icons.storage, color: blue),
+                        title: const Text('البيانات المحفوظة'),
+                        subtitle: Text(
+                            '${chats.length} محادثة، ${(jsonEncode(chats).length / 1024).ceil()} KB فالتليفون'),
+                      ),
+                      ListTile(
+                        title: const Text('حجم الخط'),
+                        subtitle: Slider(
+                          min: 12,
+                          max: 24,
+                          divisions: 6,
+                          value: size,
+                          activeColor: blue,
+                          onChanged: (v) {
+                            refresh(() {});
+                            setState(() => size = v);
+                          },
+                          onChangeEnd: (_) => save(),
+                        ),
+                      ),
+                      ListTile(
+                        leading: const Icon(Icons.delete_forever, color: red),
+                        title: const Text('مسح جميع المحادثات'),
+                        enabled: !busy,
+                        onTap: () async {
+                          Navigator.pop(sheet);
+                          final yes = await showDialog<bool>(
+                            context: context,
+                            builder: (d) => AlertDialog(
+                              title: const Text('متأكد بغيتي تمسح كلشي؟'),
+                              actions: [
+                                TextButton(
+                                    onPressed: () => Navigator.pop(d, false),
+                                    child: const Text('لا')),
+                                FilledButton(
+                                    onPressed: () => Navigator.pop(d, true),
+                                    child: const Text('مسح')),
+                              ],
+                            ),
+                          );
+                          if (yes != true) return;
+                          setState(() {
+                            chats.clear();
+                            chat = null;
+                          });
+                          save();
+                        },
+                      ),
+                      const ListTile(
+                        leading: Icon(Icons.info, color: blue),
+                        title: Text('Ami Hors Ligne 1.0'),
+                        subtitle: Text('المحادثات محفوظة غير فالتليفون ديالك'),
+                      ),
+                    ]),
+                  ),
+                ),
+              );
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              final List messages = chat?['messages'] ?? [];
+              return Scaffold(
+                extendBodyBehindAppBar: false,
+                appBar: AppBar(title: const Text('Ami Hors Ligne'), actions: [
+                  IconButton(
+                      icon: const Icon(Icons.edit_square),
+                      onPressed: busy ? null : () => setState(() => chat = null)),
+                ]),
+                drawer: Drawer(
+                  child: SafeArea(
+                    child: Column(children: [
+                      Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: FilledButton.icon(
+                          icon: const Icon(Icons.add),
+                          label: const Text('محادثة جديدة'),
+                          onPressed: busy
+                              ? null
+                              : () {
+                                  setState(() => chat = null);
+                                  Navigator.pop(context);
+                                },
+                        ),
+                      ),
+                      Expanded(
+                        child: ListView(children: [
+                          for (final c in chats)
+                            ListTile(
+                              selected: identical(c, chat),
+                              selectedColor: blue,
+                              title: Text(c['title'],
+                                  maxLines: 1, overflow: TextOverflow.ellipsis),
+                              onTap: busy
+                                  ? null
+                                  : () {
+                                      setState(() => chat = c);
+                                      Navigator.pop(context);
+                                    },
+                              trailing: IconButton(
+                                icon: const Icon(Icons.delete, color: red),
+                                onPressed: busy
+                                    ? null
+                                    : () {
+                                        setState(() {
+                                          chats.remove(c);
+                                          if (identical(c, chat)) chat = null;
+                                        });
+                                        save();
+                                      },
+                              ),
+                            ),
+                        ]),
+                      ),
+                      const Divider(),
+                      ListTile(
+                        leading: const Icon(Icons.settings),
+                        title: const Text('الإعدادات'),
+                        onTap: () {
+                          Navigator.pop(context);
+                          openSettings();
+                        },
+                      ),
+                    ]),
+                  ),
+                ),
+                body: Stack(children: [
+                  const Positioned.fill(child: Glow()),
+                  SafeArea(
+                    child: Column(children: [
+                      if (busy) const LinearProgressIndicator(color: blue),
+                      if (busy && !engine.ready)
+                        const Text('كنوجد النموذج، أول مرة كتطول شوية...'),
+                      if (error.isNotEmpty || (!busy && !engine.ready))
+                        Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Text(error.isEmpty ? 'النموذج ما تشعلش' : error),
+                        ),
+                      Expanded(
+                        child: messages.isEmpty
+                            ? Center(
+                                child: SingleChildScrollView(
+                                  child: Column(children: [
+                                    const Text('باش نقدر نعاونك؟',
+                                        style: TextStyle(fontSize: 26)),
+                                    const SizedBox(height: 20),
+                                    Wrap(spacing: 8, runSpacing: 8, children: [
+                                      for (final idea in [
+                                        'نكتة بالدارجة',
+                                        'شرح ليا Dart',
+                                        'عطيني فكرة مشروع'
+                                      ])
+                                        glass(InkWell(
+                                          onTap: () => send(idea),
+                                          child: Padding(
+                                              padding: const EdgeInsets.all(14),
+                                              child: Text(idea)),
+                                        )),
+                                    ]),
+                                  ]),
+                                ),
+                              )
+                            : ListView.builder(
+                                reverse: true,
+                                padding: const EdgeInsets.all(14),
+                                itemCount: messages.length,
+                                itemBuilder: (_, i) {
+                                  final msg = messages[messages.length - 1 - i];
+                                  final text = SelectableText(
+                                      msg[0] == '' ? '...' : msg[0],
+                                      style: TextStyle(fontSize: size, height: 1.6));
+                                  return Padding(
+                                    padding: const EdgeInsets.symmetric(vertical: 8),
+                                    child: msg[1]
+                                        ? Align(
+                                            alignment: AlignmentDirectional.centerStart,
+                                            child: glass(Padding(
+                                                padding: const EdgeInsets.all(14),
+                                                child: text)),
+                                          )
+                                        : text,
+                                  );
+                                },
+                              ),
+                      ),
+                      if (file != null)
+                        InputChip(
+                          label: Text(file![0]),
+                          onDeleted: () => setState(() => file = null),
+                        ),
+                      Padding(
+                        padding: const EdgeInsets.all(10),
+                        child: glass(Row(children: [
+                          IconButton(
+                            icon: const Icon(Icons.attach_file),
+                            onPressed: busy
+                                ? null
+                                : () => run(() async => file = await engine.readFile()),
+                          ),
+                          Expanded(
+                            child: TextField(
+                              controller: input,
+                              minLines: 1,
+                              maxLines: 4,
+                              decoration: const InputDecoration(
+                                  hintText: 'اسأل أي حاجة',
+                                  border: InputBorder.none,
+                                  contentPadding: EdgeInsets.all(16)),
+                            ),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.all(4),
+                            child: IconButton.filled(
+                                onPressed: busy ? null : () => send(input.text),
+                                icon: const Icon(Icons.arrow_upward)),
+                          ),
+                        ])),
+                      ),
+                    ]),
+                  ),
+                ]),
+              );
+            }
+          }
+          EOF
+          cat > pubspec.yaml <<'EOF'
+          name: offline_ai
+          description: Offline AI chat
+          publish_to: none
+          version: 1.0.0+1
+
+          environment:
+            sdk: ">=3.6.0 <4.0.0"
+
+          dependencies:
+            flutter:
+              sdk: flutter
+            flutter_gemma: ^1.5.9
+            flutter_gemma_litertlm: ^1.6.2
+            file_picker: 10.3.10
+            path_provider: ^2.1.5
+            syncfusion_flutter_pdf: any
+
+          flutter:
+            uses-material-design: true
+          EOF
+      - run: flutter create --platforms=android --project-name offline_ai .
+      - run: sed -i 's/flutter.minSdkVersion/26/' android/app/build.gradle*
+      - run: sed -i 's/android:label="[^"]*"/android:label="Ami Hors Ligne"/' android/app/src/main/AndroidManifest.xml
+      - name: Add model
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          mkdir -p android/app/src/main/assets/models
+          curl -fL --retry 3 -H "Authorization: Bearer $HF_TOKEN" \
+            -o android/app/src/main/assets/models/model.litertlm \
+            https://huggingface.co/litert-community/Gemma3-1B-IT/resolve/main/gemma3-1b-it-int4.litertlm
+      - run: flutter pub get
+      - run: flutter build apk --release --target-platform android-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: offline-ai-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
